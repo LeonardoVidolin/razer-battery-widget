@@ -15,7 +15,7 @@ A lightweight Windows desktop widget that shows battery level and charging statu
 2. Run the installer
 3. Launch the app—the widget appears on your desktop and an icon sits in the system tray
 
-**Requirement:** [Razer Synapse 3](https://www.razer.com/synapse-3) or [Razer Synapse 4](https://www.razer.com/synapse) must be running. The widget reads battery data from Synapse’s logs—no extra drivers or USB access needed.
+**Requirement:** [Razer Synapse 3](https://www.razer.com/synapse-3) or [Razer Synapse 4](https://www.razer.com/synapse) must be running. The widget reads battery data from Synapse’s logs—no extra drivers needed. Without Synapse, Razer mice, keyboards and headsets are still read directly over USB (headset support is confirmed on the BlackShark V2 HyperSpeed only).
 
 ---
 
@@ -97,6 +97,13 @@ Battery data is read from Razer Synapse log files (same approach as [razer-taskb
 
 - **Synapse 3:** `%LOCALAPPDATA%\Razer\Synapse3\Log\Razer Synapse 3.log`
 - **Synapse 4:** `%LOCALAPPDATA%\Razer\RazerAppEngine\User Data\Logs\systray_systrayv*.log`
+
+When Synapse is not running, devices are also read directly over HID by `lib/razer-hid-battery.ps1`, with read-only requests:
+
+- **Mice and keyboards** use Razer’s 90-byte feature-report protocol: battery `0x07/0x80`, charging `0x07/0x84`, serial `0x00/0x82`. On a HyperSpeed dongle shared by two devices, the top bit of the transaction id picks the device (`0x1F` for the dongle’s own device, `0x9F` for the second one).
+- **Headsets** use 64-byte reports on vendor page `0xFF14`: serial `0x00`, battery `0x21`, charging `0x2A`. This was worked out from Synapse’s traffic with a BlackShark V2 HyperSpeed.
+
+A reading carries the device’s serial, which is also Synapse’s id for it, so it replaces that device’s stale log entry and keeps its Synapse name. While Synapse runs, the helper touches no device, because Synapse uses the same channel. `scripts/probe-razer-hid.ps1` lists every Razer HID interface and tries the requests by hand, which helps when diagnosing a new device.
 
 Device names and keywords can be extended in `renderer.js` to support more products.
 

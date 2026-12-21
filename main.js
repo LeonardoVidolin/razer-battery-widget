@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { RazerWatcher } = require('./watcher/razer_watcher');
 const { readWindowsAudioLevels, setWindowsAudioLevels, shutdownAudioWorker } = require('./lib/read_windows_audio');
+const { readHidBatteries, shutdownHidWorker } = require('./lib/hid_battery');
 
 // Use a local userData folder in dev so cache/settings aren't blocked (e.g. "Access is denied")
 if (!app.isPackaged) {
@@ -237,6 +238,111 @@ function showWidgetWithoutStealingFocus() {
   applyAlwaysOnTopToMainWindow();
 }
 
+/**
+ * Fallback for when Synapse is not running (closed, or replaced by another tool): batteries read
+ * straight from the devices over HID (mice, keyboards and headsets; see lib/razer-hid-battery.ps1).
+ * While Synapse runs the helper touches no device and its logs stay the only source.
+ */
+/** Shown for a device that reports no name and that Synapse's logs never named either. */
+const HID_UNNAMED_DEVICE = 'Razer wireless device';
+let hidSynapseRunning = true;
+/** When the helper last saw Synapse start (0 = not running at the last read). */
+let hidSynapseSeenAt = 0;
+/**
+ * Synapse takes a while after starting before it logs batteries. Meanwhile the last direct
+ * readings stay on screen, so the widget does not go blank (and fire the "no data" warning).
+ * Past this, an empty Synapse counts as stuck again.
+ */
+const HID_HANDOVER_MS = 2 * 60 * 1000;
+/**
+ * Last direct reading per device. handle = the device's serial, which is also Synapse's handle
+ * for it, so a reading lines up with the device's log entry (and its name).
+ * @type {Map<string, { handle: string, pid: number, name: string, batteryPercentage: number, isCharging: boolean }>}
+ */
+const hidDevices = new Map();
+let hidReadInFlight = null;
+
+function refreshHidDevices() {
+  if (process.platform !== 'win32' || isQuitting) return Promise.resolve();
+  if (hidReadInFlight) return hidReadInFlight;
+  hidReadInFlight = (async () => {
+    try {
+      const reading = await readHidBatteries(app);
+      if (!reading || isQuitting) return;
+      hidSynapseRunning = reading.synapseRunning;
+      if (reading.synapseRunning) {
+        if (!hidSynapseSeenAt) hidSynapseSeenAt = Date.now();
+        // Keep the last readings for the handover (see listAllDevices); drop them once it is over.
+        if (razerWatcher && razerWatcher.listDevices().length > 0) hidDevices.clear();
+        else if (Date.now() - hidSynapseSeenAt >= HID_HANDOVER_MS) hidDevices.clear();
+        return;
+      }
+      hidSynapseSeenAt = 0;
+      for (const d of reading.devices) {
+        const handle = d.serial || `hid-1532-${d.pid.toString(16).padStart(4, '0')}${d.name ? '' : '-2'}`;
+        hidDevices.set(handle, {
+          handle,
+          pid: d.pid,
+          name: d.name,
+          batteryPercentage: d.battery,
+          isCharging: d.charging,
+        });
+      }
+      // A device that did not answer (e.g. asleep) keeps its last reading while its receiver is
+      // plugged in; once the receiver is gone, so is the device.
+      const present = new Set(reading.present);
+      for (const [handle, d] of [...hidDevices]) {
+        if (!present.has(d.pid)) hidDevices.delete(handle);
+      }
+    } catch (e) {
+      console.warn('refreshHidDevices:', e.message);
+    } finally {
+      hidReadInFlight = null;
+    }
+  })();
+  return hidReadInFlight;
+}
+
+/**
+ * HID readings in the renderer's shape. The name comes from the device's log entry when Synapse
+ * ever logged it (same handle), so it matches what Synapse showed and any per-name "Show as"
+ * choice; otherwise from the device itself.
+ */
+function hidDevicesForRenderer(fromLogs) {
+  const logByHandle = new Map(fromLogs.map((d) => [String(d.handle), d]));
+  return [...hidDevices.values()].map((d) => {
+    const logged = logByHandle.get(d.handle);
+    return {
+      name: (logged && logged.name) || d.name || HID_UNNAMED_DEVICE,
+      handle: d.handle,
+      batteryPercentage: d.batteryPercentage,
+      isCharging: d.isCharging,
+      isConnected: true,
+    };
+  });
+}
+
+/**
+ * Devices for the widget: Synapse's logs, plus the HID readings while Synapse is not running.
+ * A HID reading replaces the (stale) log entry of the same device; devices only in the logs keep
+ * their last logged value, as before.
+ */
+function listAllDevices() {
+  const fromLogs = razerWatcher ? razerWatcher.listDevices() : [];
+  if (hidDevices.size === 0) return fromLogs;
+  if (hidSynapseRunning) {
+    const inHandover = hidSynapseSeenAt && Date.now() - hidSynapseSeenAt < HID_HANDOVER_MS;
+    return fromLogs.length === 0 && inHandover ? hidDevicesForRenderer(fromLogs) : fromLogs;
+  }
+  const hid = hidDevicesForRenderer(fromLogs);
+  const hidHandles = new Set(hid.map((d) => d.handle));
+  const hidNames = new Set(hid.map((d) => d.name.trim().toLowerCase()));
+  return [
+    ...hid,
+    ...fromLogs.filter((d) => !hidHandles.has(String(d.handle)) && !hidNames.has(d.name.trim().toLowerCase())),
+  ];
+}
+
 function pushDevicesToRenderer() {
   if (isQuitting || !razerWatcher) return;
   updateSynapseStatus();
@@ -244,7 +350,7 @@ function pushDevicesToRenderer() {
   try {
     const wc = mainWindow.webContents;
     if (wc.isDestroyed()) return;
-    wc.send('devices-update', razerWatcher.listDevices());
+    wc.send('devices-update', listAllDevices());
     wc.send('synapse-status', getSynapseStatus());
   } catch (e) {
     console.warn('pushDevicesToRenderer:', e.message);
@@ -277,7 +383,7 @@ function getSynapseStatus() {
 function updateSynapseStatus() {
   if (isQuitting || !razerWatcher || !watcherStartedAt) return;
   const noData =
-    razerWatcher.listDevices().length === 0 && Date.now() - watcherStartedAt >= SYNAPSE_NO_DATA_GRACE_MS;
+    listAllDevices().length === 0 && Date.now() - watcherStartedAt >= SYNAPSE_NO_DATA_GRACE_MS;
   if (noData === synapseNoData) return;
   synapseNoData = noData;
   if (noData && !synapseWarnedThisLaunch) {
@@ -353,7 +459,7 @@ let lastWindowMoveAt = 0;
 async function tickDevicesFromMain() {
   if (!razerWatcher || isQuitting) return;
   try {
-    await razerWatcher.refresh();
+    await Promise.all([razerWatcher.refresh(), refreshHidDevices()]);
   } catch (e) {
     console.warn('tickDevicesFromMain:', e.message);
   }
@@ -677,15 +783,7 @@ app.whenReady().then(() => {
   watcherStartedAt = Date.now();
   setTimeout(pushDevicesToRenderer, SYNAPSE_NO_DATA_GRACE_MS + 500);
   // Extra reads at startup so headsets appear sooner (Synapse often logs them late)
-  [400, 1500, 3000, 8000, 15000, 30000].forEach((ms) => {
-    setTimeout(async () => {
-      if (!razerWatcher || isQuitting) return;
-      try {
-        await razerWatcher.refresh();
-      } catch (_) {}
-      pushDevicesToRenderer();
-    }, ms);
-  });
+  [400, 1500, 3000, 8000, 15000, 30000].forEach((ms) => setTimeout(tickDevicesFromMain, ms));
 
   devicesPushTimer = setInterval(tickDevicesFromMain, DEVICES_POLL_MS);
   setTimeout(tickDevicesFromMain, 2500);
@@ -731,6 +829,7 @@ app.on('before-quit', () => {
     alwaysOnTopPollTimer = null;
   }
   shutdownAudioWorker();
+  shutdownHidWorker();
   destroyDeviceTrays();
   if (tray) try { tray.destroy(); tray = null; } catch (_) {}
   if (razerWatcher) razerWatcher.stop();
@@ -753,12 +852,11 @@ ipcMain.handle('set-audio-levels', async (_, payload) => {
   }
   return out;
 });
-ipcMain.handle('get-devices', () => (razerWatcher ? razerWatcher.listDevices() : []));
+ipcMain.handle('get-devices', () => listAllDevices());
 ipcMain.handle('refresh-devices', async () => {
   if (razerWatcher) {
-    await razerWatcher.refresh();
-    pushDevicesToRenderer();
-    return razerWatcher.listDevices();
+    await tickDevicesFromMain();
+    return listAllDevices();
   }
   return [];
 });

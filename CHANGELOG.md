@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Battery without Synapse** — when Synapse is not running (closed, or replaced by another tool), the widget now reads battery and charging state straight from Razer mice, keyboards and headsets over USB/HID, with no driver or admin rights. Both devices on a shared HyperSpeed dongle (e.g. a mouse and a keyboard) are read. Headset support was worked out on a BlackShark V2 HyperSpeed; other headsets may not answer. While Synapse runs nothing changes: its logs stay the only source and the devices are not touched.
+
 ## [1.7.0] — 2026-10-20
 
 ### Added
